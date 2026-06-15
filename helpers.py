@@ -201,85 +201,177 @@ def _bars_to_series_close(bars, symbol: str | None = None) -> pd.Series:
     return ser.groupby(level=0).last().dropna().sort_index()
 
 
+def percentile_rank(series: pd.Series, window: int) -> pd.Series:
+    return series.rolling(window).apply(
+        lambda x: pd.Series(x).rank(pct=True).iloc[-1]
+        if np.isfinite(x).all()
+        else np.nan,
+        raw=False,
+    )
+
+
+def covariance_risk_parity_weights(cov: pd.DataFrame) -> pd.Series:
+    diag = np.diag(cov.values)
+    inv_var = 1.0 / np.where(diag > 0, diag, np.nan)
+    inv_var = np.nan_to_num(inv_var, nan=0.0, posinf=0.0, neginf=0.0)
+    if inv_var.sum() == 0:
+        return pd.Series(
+            np.repeat(1.0 / len(cov.columns), len(cov.columns)), index=cov.columns
+        )
+    w = inv_var / inv_var.sum()
+    return pd.Series(w, index=cov.columns)
+
+
 def _compute_target_weights_and_leverage(
     px: pd.DataFrame,
     *,
     tickers: tuple[str, str, str],
-    vol_lookback: int = 60,
+    vol_lookback: int = 40,
+    cov_lookback: int = 60,
+    momentum_lookback: int = 63,
     target_vol: float = 0.10,
     leverage_cap: float = 2.0,
     high_vol_anchor: str = "SPY",
-    high_vol_window: int = 63,
-    high_vol_threshold: float = 0.20,
+    regime_window: int = 126,
+    enter_score: float = 0.65,
+    exit_score: float = 0.45,
     baseline_when_inactive: tuple[float, float, float] = (0.0, 1.0, 0.0),
+    momentum_tilt_strength: float = 0.30,
+    max_asset_weight: float = 0.65,
 ) -> dict:
     """
-    Computes *latest* target weights + leverage using 1-day lag logic.
+    Computes latest target weights + leverage using the enhanced notebook logic.
     """
+    vol_lookback = int(vol_lookback)
+    cov_lookback = int(cov_lookback)
+    momentum_lookback = int(momentum_lookback)
+    regime_window = int(regime_window)
+    target_vol = float(target_vol)
+    leverage_cap = float(leverage_cap)
+    enter_score = float(enter_score)
+    exit_score = float(exit_score)
+    momentum_tilt_strength = float(momentum_tilt_strength)
+    max_asset_weight = float(max_asset_weight)
+
     cols = list(tickers)
     px = px[cols].dropna()
 
-    if len(px) < max(vol_lookback, high_vol_window) + 10:
+    min_history = max(regime_window, cov_lookback, momentum_lookback, vol_lookback) + 20
+    if len(px) < min_history:
         raise ValueError("Not enough history for requested windows.")
 
     r = px.pct_change().dropna()
     idx = r.index
 
-    # -------------------------------------------------
-    # High-vol regime signal (anchor realized vol)
-    # -------------------------------------------------
-    rv = r[high_vol_anchor].rolling(high_vol_window).std(ddof=1) * np.sqrt(
+    anchor_rv = r[high_vol_anchor].rolling(vol_lookback).std(ddof=1) * np.sqrt(
         PERIODS_PER_YEAR
     )
-    active = (rv >= high_vol_threshold).astype(float).reindex(idx).fillna(0.0)
+    anchor_rv_pct = percentile_rank(anchor_rv, regime_window)
 
-    # -------------------------------------------------
-    # Risk parity weights (inverse vol, 1-day lag)
-    # -------------------------------------------------
-    vol = r.rolling(vol_lookback).std(ddof=1).shift(1)
-    inv = 1.0 / vol.replace(0.0, np.nan)
-    w_rp = inv.div(inv.sum(axis=1), axis=0)
+    avg_corr = pd.Series(index=idx, dtype=float)
+    dispersion = pd.Series(index=idx, dtype=float)
+    rp_weights = pd.DataFrame(index=idx, columns=cols, dtype=float)
+    tilt_weights = pd.DataFrame(index=idx, columns=cols, dtype=float)
 
-    # Warm-up → equal weight
-    w_rp = w_rp.fillna(pd.Series(1 / len(cols), index=cols)).ffill()
-
-    # -------------------------------------------------
-    # Baseline weights (inactive)
-    # -------------------------------------------------
+    base = np.array(baseline_when_inactive, dtype=float)
+    if np.any(base < 0):
+        raise ValueError("baseline_when_inactive cannot contain negative weights.")
+    base = base / base.sum() if base.sum() > 0 else np.zeros(len(cols))
     w_base = pd.DataFrame(
-        np.tile(np.array(baseline_when_inactive, float), (len(idx), 1)),
-        index=idx,
-        columns=cols,
-    )
-    w_base = w_base.div(w_base.sum(axis=1), axis=0)
-
-    # -------------------------------------------------
-    # Select weights by regime
-    # -------------------------------------------------
-    cond = (active.values > 0.5).reshape(-1, 1)
-    w_target = pd.DataFrame(
-        np.where(cond, w_rp.values, w_base.values),
+        np.tile(base, (len(idx), 1)),
         index=idx,
         columns=cols,
     )
 
-    # -------------------------------------------------
-    # Portfolio vol targeting (1-day lag)
-    # -------------------------------------------------
+    for dt in idx:
+        hist = r.loc[:dt, cols].tail(cov_lookback)
+        if len(hist) >= cov_lookback:
+            cov = hist.cov()
+            corr = hist.corr()
+            avg_corr.loc[dt] = corr.where(~np.eye(len(cols), dtype=bool)).stack().mean()
+            rp_w = covariance_risk_parity_weights(cov)
+            rp_weights.loc[dt] = rp_w.values
+            dispersion.loc[dt] = float(hist.mean().std() * np.sqrt(PERIODS_PER_YEAR))
+
+        mom_hist = px.loc[:dt, cols]
+        if len(mom_hist) > momentum_lookback:
+            mom = mom_hist.iloc[-1] / mom_hist.iloc[-momentum_lookback - 1] - 1.0
+            mom = mom.clip(lower=0.0)
+            if mom.sum() == 0:
+                mom = pd.Series(
+                    np.repeat(1.0 / len(cols), len(cols)),
+                    index=cols,
+                )
+            else:
+                mom = mom / mom.sum()
+            tilt_weights.loc[dt] = mom.values
+
+    equal_weight = pd.Series(np.repeat(1.0 / len(cols), len(cols)), index=cols)
+    rp_weights = rp_weights.ffill().fillna(equal_weight)
+    tilt_weights = tilt_weights.ffill().fillna(equal_weight)
+
+    avg_corr_pct = percentile_rank(avg_corr, regime_window)
+    dispersion_pct = percentile_rank(dispersion, regime_window)
+    regime_score = (
+        0.45 * anchor_rv_pct + 0.35 * (1.0 - avg_corr_pct) + 0.20 * dispersion_pct
+    ).clip(0.0, 1.0)
+    regime_score = regime_score.shift(1).reindex(idx)
+
+    active = pd.Series(0.0, index=idx)
+    is_on = False
+    for dt in idx:
+        score = regime_score.loc[dt]
+        if np.isnan(score):
+            active.loc[dt] = 1.0 if is_on else 0.0
+            continue
+        if not is_on and score >= enter_score:
+            is_on = True
+        elif is_on and score <= exit_score:
+            is_on = False
+        active.loc[dt] = 1.0 if is_on else 0.0
+
+    active_strength = active * regime_score.fillna(0.0)
+
+    w_active = (
+        (1.0 - momentum_tilt_strength) * rp_weights
+        + momentum_tilt_strength * tilt_weights
+    )
+    w_active = w_active.clip(lower=0.0, upper=max_asset_weight)
+    w_active = w_active.div(w_active.sum(axis=1), axis=0).fillna(rp_weights)
+
+    w_target = w_base.mul(1.0 - active_strength, axis=0) + w_active.mul(
+        active_strength, axis=0
+    )
+    w_target = w_target.div(w_target.sum(axis=1).replace(0.0, np.nan), axis=0).fillna(
+        w_base
+    )
+
     port_ret = (r[cols] * w_target[cols]).sum(axis=1)
     realized = port_ret.rolling(vol_lookback).std(ddof=1) * np.sqrt(PERIODS_PER_YEAR)
     leverage = (target_vol / realized).clip(0.0, leverage_cap).shift(1).fillna(1.0)
 
     dt = idx[-1]
+    prev_dt = idx[-2] if len(idx) >= 2 else None
 
     return {
         "asof": dt,
+        "prev_asof": prev_dt,
         "active": float(active.loc[dt]),
-        "anchor_realized_vol": float(rv.loc[dt]),
+        "active_strength": float(active_strength.loc[dt]),
+        "prev_active_strength": (
+            float(active_strength.loc[prev_dt]) if prev_dt is not None else np.nan
+        ),
+        "regime_score": float(regime_score.loc[dt]),
+        "anchor_realized_vol": float(anchor_rv.loc[dt]),
+        "avg_corr": float(avg_corr.loc[dt]),
+        "dispersion": float(dispersion.loc[dt]),
         "weights": w_target.loc[dt],
-        "risk_parity_weights": w_rp.loc[dt],
+        "risk_parity_weights": rp_weights.loc[dt],
+        "tilt_weights": tilt_weights.loc[dt],
+        "active_weights": w_active.loc[dt],
         "baseline_weights": w_base.loc[dt],
         "leverage": float(leverage.loc[dt]),
+        "portfolio_realized_vol": float(realized.loc[dt]),
         "last_close": px.loc[dt],
     }
 
@@ -300,30 +392,26 @@ def _should_trade_today(
     return asof in set(rb_dates)
 
 
-def _current_portfolio_weights(
-    api, tickers: tuple[str, str, str], last_close: pd.Series
-) -> pd.Series:
-    """
-    Compute current portfolio weights across `tickers` using Alpaca positions * last_close.
-    Missing positions treated as 0.
-    """
+def _current_portfolio_exposure_state(
+    api, tickers: tuple[str, str, str], last_close: pd.Series, account_equity: float
+) -> tuple[pd.Series, float]:
     pos_map: dict[str, float] = {}
     for p in api.list_positions():
         pos_map[str(p.symbol).upper()] = float(p.qty)
 
-    vals: dict[str, float] = {}
-    total = 0.0
+    exposures: dict[str, float] = {}
+    gross_exposure = 0.0
     for t in tickers:
         qty = float(pos_map.get(t.upper(), 0.0))
         px = float(last_close.get(t, np.nan))
-        v = 0.0 if (qty == 0.0 or (not np.isfinite(px)) or px <= 0.0) else qty * px
-        vals[t] = v
-        total += v
+        exposure = (
+            0.0 if (qty == 0.0 or (not np.isfinite(px)) or px <= 0.0) else qty * px
+        )
+        exposures[t] = exposure / account_equity if account_equity > 0.0 else 0.0
+        gross_exposure += exposure
 
-    if total <= 0.0:
-        return pd.Series({t: 0.0 for t in tickers}, dtype=float)
-
-    return pd.Series({t: vals[t] / total for t in tickers}, dtype=float)
+    cash_weight = 1.0 - (gross_exposure / account_equity) if account_equity > 0.0 else 0.0
+    return pd.Series(exposures, dtype=float), float(cash_weight)
 
 
 def run_single_iteration(
@@ -337,16 +425,24 @@ def run_single_iteration(
     is_rebalance_date: str = "W-FRI",  # calendar rule, e.g. "W-FRI" or "M"
     forced_rebalance: bool = False,  # NEW: force rebalance today (ignores calendar+drift)
     # Strategy params
-    vol_lookback: int = 60,
+    vol_lookback: int = 40,
+    cov_lookback: int = 60,
+    momentum_lookback: int = 63,
     target_vol: float = 0.10,
     leverage_cap: float = 2.0,
     high_vol_anchor: str = "SPY",
-    high_vol_window: int = 63,
-    high_vol_threshold: float = 0.20,
+    high_vol_window: int = 63,  # legacy alias for the prior algorithm
+    high_vol_threshold: float = 0.20,  # legacy alias for the prior algorithm
+    regime_window: int = 126,
+    enter_score: float = 0.65,
+    exit_score: float = 0.45,
     baseline_when_inactive: tuple[float, float, float] = (0.0, 1.0, 0.0),
+    momentum_tilt_strength: float = 0.30,
+    max_asset_weight: float = 0.65,
     # NEW: drift-based trigger
     drift_threshold: float | None = 0.08,  # L1 drift in weights; None disables
-    drift_only_when_active: bool = True,  # recommended: only drift-trade when active==1
+    drift_only_when_active: bool = True,  # recommended: only drift-trade when active_strength > 0
+    active_strength_change_threshold: float = 0.15,
     # History
     min_days: int = 420,
 ) -> dict:
@@ -354,9 +450,7 @@ def run_single_iteration(
     Single-iteration execution for Alpaca.
 
     - Computes target weights + leverage each run (using only past data, no lookahead).
-    - Trades only when:
-        (calendar rebalance date) OR (drift >= drift_threshold) OR (forced_rebalance=True).
-      *Optionally* drift-trigger only when active==1.
+    - Trades only when calendar, drift, active-strength change, or forced rebalance triggers.
     - When not trading, returns diagnostics.
 
     Notes:
@@ -390,7 +484,8 @@ def run_single_iteration(
         raise RuntimeError(f"Missing price history for: {missing}")
 
     px = px[[t.upper() for t in tickers]].dropna()
-    if len(px) < max(vol_lookback, high_vol_window) + 10:
+    min_history = max(regime_window, cov_lookback, momentum_lookback, vol_lookback) + 20
+    if len(px) < min_history:
         raise RuntimeError("Not enough history to compute signals.")
 
     # --------------------------------------------
@@ -400,12 +495,17 @@ def run_single_iteration(
         px,
         tickers=tuple([t.upper() for t in tickers]),
         vol_lookback=vol_lookback,
+        cov_lookback=cov_lookback,
+        momentum_lookback=momentum_lookback,
         target_vol=target_vol,
         leverage_cap=leverage_cap,
         high_vol_anchor=high_vol_anchor.upper(),
-        high_vol_window=high_vol_window,
-        high_vol_threshold=high_vol_threshold,
+        regime_window=regime_window,
+        enter_score=enter_score,
+        exit_score=exit_score,
         baseline_when_inactive=baseline_when_inactive,
+        momentum_tilt_strength=momentum_tilt_strength,
+        max_asset_weight=max_asset_weight,
     )
 
     asof: pd.Timestamp = sig["asof"]
@@ -416,26 +516,52 @@ def run_single_iteration(
         sig["last_close"].reindex([t.upper() for t in tickers]).astype(float)
     )
     active: float = float(sig["active"])
+    active_strength: float = float(sig["active_strength"])
+    prev_active_strength: float = float(sig.get("prev_active_strength", np.nan))
     lev: float = float(sig["leverage"])
 
     # --------------------------------------------
-    # Trade gating: calendar OR drift OR forced
+    # Trade gating: calendar OR drift OR signal change OR forced
     # --------------------------------------------
     should_trade_calendar = _should_trade_today(px.index, asof, is_rebalance_date)
 
+    account_equity: float | None = None
     drift: Optional[float] = None
     should_trade_drift = False
     if drift_threshold is not None:
-        w_now = _current_portfolio_weights(
-            api, tuple([t.upper() for t in tickers]), last_close
+        account_equity = float(api.get_account().equity)
+        w_now, cash_now = _current_portfolio_exposure_state(
+            api,
+            tuple([t.upper() for t in tickers]),
+            last_close,
+            account_equity,
         )
-        drift = float((w_now - w_target).abs().sum())
+        w_target_exposure = w_target * lev
+        cash_target = 1.0 - float(w_target_exposure.sum())
+        drift = float((w_now - w_target_exposure).abs().sum() + abs(cash_now - cash_target))
         if drift_only_when_active:
-            should_trade_drift = (active > 0.5) and (drift >= float(drift_threshold))
+            should_trade_drift = (active_strength > 0.0) and (
+                drift >= float(drift_threshold)
+            )
         else:
             should_trade_drift = drift >= float(drift_threshold)
 
-    should_trade = bool(forced_rebalance or should_trade_calendar or should_trade_drift)
+    active_strength_change = (
+        abs(active_strength - prev_active_strength)
+        if math.isfinite(prev_active_strength)
+        else np.nan
+    )
+    should_trade_signal_change = bool(
+        math.isfinite(active_strength_change)
+        and active_strength_change >= float(active_strength_change_threshold)
+    )
+
+    should_trade = bool(
+        forced_rebalance
+        or should_trade_calendar
+        or should_trade_drift
+        or should_trade_signal_change
+    )
 
     # --------------------------------------------
     # Diagnostics payload (always)
@@ -446,24 +572,44 @@ def run_single_iteration(
         "should_trade": should_trade,
         "should_trade_calendar": bool(should_trade_calendar),
         "should_trade_drift": bool(should_trade_drift),
+        "should_trade_signal_change": bool(should_trade_signal_change),
         "rebalance_rule": is_rebalance_date,
         "drift": drift,
         "drift_threshold": drift_threshold,
         "drift_only_when_active": drift_only_when_active,
         "active": active,
+        "active_strength": active_strength,
+        "prev_active_strength": prev_active_strength,
+        "active_strength_change": active_strength_change,
+        "active_strength_change_threshold": active_strength_change_threshold,
+        "regime_score": float(sig.get("regime_score", np.nan)),
         "anchor_realized_vol": float(sig.get("anchor_realized_vol", np.nan)),
+        "avg_corr": float(sig.get("avg_corr", np.nan)),
+        "dispersion": float(sig.get("dispersion", np.nan)),
+        "portfolio_realized_vol": float(sig.get("portfolio_realized_vol", np.nan)),
         "weights": w_target.to_dict(),
+        "risk_parity_weights": sig["risk_parity_weights"].to_dict(),
+        "tilt_weights": sig["tilt_weights"].to_dict(),
+        "active_weights": sig["active_weights"].to_dict(),
+        "target_exposure_weights": (w_target * lev).to_dict(),
         "leverage": lev,
         "last_close": last_close.to_dict(),
         "equity_fraction": float(equity_fraction),
         "Params": {
             "tickers": tuple([t.upper() for t in tickers]),
             "vol_lookback": vol_lookback,
+            "cov_lookback": cov_lookback,
+            "momentum_lookback": momentum_lookback,
             "target_vol": target_vol,
             "leverage_cap": leverage_cap,
             "high_vol_anchor": high_vol_anchor.upper(),
+            "regime_window": regime_window,
+            "enter_score": enter_score,
+            "exit_score": exit_score,
             "high_vol_window": high_vol_window,
             "high_vol_threshold": high_vol_threshold,
+            "momentum_tilt_strength": momentum_tilt_strength,
+            "max_asset_weight": max_asset_weight,
             "baseline_when_inactive": baseline_when_inactive,
             "periods_per_year": PERIODS_PER_YEAR,
             "feed": feed,
@@ -471,6 +617,7 @@ def run_single_iteration(
             "is_rebalance_date": is_rebalance_date,
             "drift_threshold": drift_threshold,
             "drift_only_when_active": drift_only_when_active,
+            "active_strength_change_threshold": active_strength_change_threshold,
             "forced_rebalance": forced_rebalance,
         },
     }
@@ -494,7 +641,9 @@ def run_single_iteration(
                     f"Skipped trading: forced={forced_rebalance}, "
                     f"calendar={should_trade_calendar} (rule={is_rebalance_date}), "
                     f"drift={drift} (thr={drift_threshold}, only_when_active={drift_only_when_active}), "
-                    f"active={active}."
+                    f"active_strength_change={active_strength_change} "
+                    f"(thr={active_strength_change_threshold}), active={active}, "
+                    f"active_strength={active_strength}."
                 ),
             }
         )
@@ -503,7 +652,8 @@ def run_single_iteration(
     # --------------------------------------------
     # Position sizing (only when trading)
     # --------------------------------------------
-    account_equity = float(api.get_account().equity)
+    if account_equity is None:
+        account_equity = float(api.get_account().equity)
     alloc_equity = account_equity * float(equity_fraction)
 
     target_qty: dict[str, int] = {}
@@ -541,7 +691,8 @@ def run_single_iteration(
             "execution": executions,
             "note": (
                 f"Traded: forced={forced_rebalance}, calendar={should_trade_calendar}, "
-                f"drift_trigger={should_trade_drift}, drift={drift}."
+                f"drift_trigger={should_trade_drift}, signal_change_trigger={should_trade_signal_change}, "
+                f"drift={drift}."
             ),
         }
     )
