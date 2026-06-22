@@ -136,7 +136,7 @@ if EMAIL_POSITIONS:
         from_address=FROM_ADDRESS,
     )
 
-    status = "Live" if LIVE_TRADE else "Test"
+    status = "Live" if LIVE_TRADE else "Paper"
     today = datetime.utcnow().strftime("%Y-%m-%d")
 
     subject = f"Volatility Harvest Report - {status} - {today}"
