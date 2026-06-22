@@ -792,6 +792,7 @@ def export_strategy_json(
     *,
     strategy_name: str = "etf-volatility-harvest",
     equity_fraction: float = 1.0,
+    app_state: str = "PAPER",
 ) -> dict:
     """
     Export a run_single_iteration() result as a compact strategy JSON payload.
@@ -802,16 +803,17 @@ def export_strategy_json(
     - `gross_exposure` / `net_exposure` are derived from exported positions.
     """
 
+    app_state = str(app_state or "PAPER").upper()
     weights = result.get("weights") or {}
     leverage = _to_float(result.get("leverage"), default=0.0)
 
     capital_requested = _to_float(equity_fraction, default=0.0)
 
-    trade_today = capital_requested > 0.0
-    liquidate_when_inactive = capital_requested <= 0.0
+    trade_today = bool(result.get("should_trade")) and app_state != "OBSERVE"
+    liquidate_when_inactive = trade_today and capital_requested <= 0.0
 
     positions = []
-    if trade_today:
+    if weights:
         for symbol, weight in weights.items():
             target_weight = _to_float(weight) * leverage
             if abs(target_weight) <= 1e-12:
@@ -830,6 +832,7 @@ def export_strategy_json(
 
     payload = {
         "strategy": strategy_name,
+        "app_state": app_state,
         "trade_today": trade_today,
         "liquidate_when_inactive": liquidate_when_inactive,
         "capital_requested": round(capital_requested, 10),
@@ -844,6 +847,71 @@ def export_strategy_json(
         f.write("\n")
 
     return payload
+
+
+def print_allocation_report(result: dict, stream: Optional[TextIO] = None) -> str:
+    """
+    Pretty-print allocation diagnostics from run_single_iteration() output.
+
+    Intended for OBSERVE mode and other read-only reporting flows.
+    """
+
+    buf = io.StringIO()
+
+    def w(line=""):
+        buf.write(line + "\n")
+
+    asof = result.get("asof")
+    active = result.get("active")
+    active_strength = result.get("active_strength")
+    regime_score = result.get("regime_score")
+    leverage = result.get("leverage")
+    weights = result.get("weights", {}) or {}
+    target_exposure_weights = result.get("target_exposure_weights", {}) or {}
+
+    w("=" * 72)
+    w(f"Allocation report as of: {asof.date() if asof is not None else 'N/A'}")
+    w(f"High-vol regime active: {bool(active)}")
+    w(
+        f"Active strength: {active_strength:.4f}"
+        if isinstance(active_strength, (int, float))
+        else "Active strength: N/A"
+    )
+    w(
+        f"Regime score: {regime_score:.4f}"
+        if isinstance(regime_score, (int, float))
+        else "Regime score: N/A"
+    )
+    w(
+        f"Leverage: {leverage:.2f}"
+        if isinstance(leverage, (int, float))
+        else "Leverage: N/A"
+    )
+    w("-" * 72)
+
+    header = f"{'Symbol':<8} {'Weight%':>10} {'Exposure%':>12}"
+    w(header)
+    w("-" * len(header))
+
+    for sym in sorted(weights):
+        weight = _to_float(weights.get(sym)) * 100.0
+        exposure = _to_float(target_exposure_weights.get(sym)) * 100.0
+        w(f"{sym:<8} {weight:>9.2f}% {exposure:>11.2f}%")
+
+    cash_exposure = max(
+        0.0,
+        (1.0 - sum(_to_float(v) for v in target_exposure_weights.values())) * 100.0,
+    )
+    w("-" * len(header))
+    w(f"{'CASH':<8} {'0.00%':>10} {cash_exposure:>11.2f}%")
+    w("=" * 72)
+
+    out = buf.getvalue()
+
+    if stream:
+        print(out, file=stream)
+
+    return out
 
 
 def upload_file_to_digitalocean_spaces(
